@@ -1,18 +1,17 @@
 import React, { useState, useRef, useCallback } from 'react';
 import { Navigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
-import { useCorpus } from '@/contexts/CorpusContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { useToast } from '@/hooks/use-toast';
-import { Video, Play, Square, RotateCcw, Upload, Camera } from 'lucide-react';
+import { Video, Play, Square, RotateCcw, Upload, Camera, Loader2 } from 'lucide-react';
+import { Progress } from '@/components/ui/progress';
 
 const Contribute = () => {
-  const { user, isLoading } = useAuth();
-  const { addVideo } = useCorpus();
+  const { user, isLoading, accessToken } = useAuth();
   const { toast } = useToast();
   
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -23,6 +22,8 @@ const Contribute = () => {
   const [recordedUrl, setRecordedUrl] = useState<string | null>(null);
   const [isPreviewMode, setIsPreviewMode] = useState(false);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   
   const [metadata, setMetadata] = useState({
     signLabel: '',
@@ -35,8 +36,8 @@ const Contribute = () => {
     return (
       <div className="min-h-screen flex items-center justify-center">
         <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-primary mx-auto mb-4"></div>
-          <p className="text-muted-foreground">Loading...</p>
+          <Loader2 className="h-12 w-12 animate-spin text-primary mx-auto mb-4" />
+          <p className="text-muted-foreground">Loading user data...</p>
         </div>
       </div>
     );
@@ -126,7 +127,6 @@ const Contribute = () => {
       const url = URL.createObjectURL(file);
       setRecordedUrl(url);
       setIsPreviewMode(true);
-      setRecordedBlob(file);
       stopCamera();
     } else {
       toast({
@@ -138,7 +138,9 @@ const Contribute = () => {
   };
 
   const handleSubmit = async () => {
-    if (!recordedBlob && !uploadedFile) {
+    const fileToUpload = uploadedFile || recordedBlob;
+
+    if (!fileToUpload) {
       toast({
         title: "No Video",
         description: "Please record or upload a video first.",
@@ -146,7 +148,7 @@ const Contribute = () => {
       });
       return;
     }
-
+  
     if (!metadata.signLabel || !metadata.language || !metadata.ageGroup || !metadata.handedness) {
       toast({
         title: "Incomplete Form",
@@ -155,31 +157,114 @@ const Contribute = () => {
       });
       return;
     }
+  
+    setIsSubmitting(true);
+    setUploadProgress(0);
+  
+    const API_BASE_URL = 'https://api.corpus.swecha.org/api/v1';
 
-    // Simulate video upload and processing
-    const videoUrl = recordedUrl || URL.createObjectURL(uploadedFile!);
-    
-    addVideo({
-      videoUrl,
-      thumbnailUrl: '/placeholder.svg', // In a real app, generate thumbnail
-      metadata: metadata as any,
-      contributorId: user.id,
-      contributorName: user.name
-    });
+    try {
+      // Step 1: Generate a UUID for the chunked upload and define filename
+      const upload_uuid = crypto.randomUUID();
+      const filename = uploadedFile?.name || `recording-${Date.now()}.webm`;
 
-    toast({
-      title: "Video Submitted!",
-      description: "Your sign has been submitted for review. Thank you for contributing!",
-    });
+      // Step 2: Chunked file upload
+      const chunkSize = 5 * 1024 * 1024; // 5MB
+      const totalChunks = Math.ceil(fileToUpload.size / chunkSize);
 
-    // Reset form
-    setMetadata({
-      signLabel: '',
-      language: '',
-      ageGroup: '',
-      handedness: ''
-    });
-    resetRecording();
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * chunkSize;
+        const end = Math.min(start + chunkSize, fileToUpload.size);
+        const chunk = fileToUpload.slice(start, end);
+
+        const formData = new FormData();
+        formData.append('chunk', chunk, filename);
+        formData.append('filename', filename);
+        formData.append('chunk_index', String(i));
+        formData.append('total_chunks', String(totalChunks));
+        formData.append('upload_uuid', upload_uuid);
+
+        const uploadChunkResponse = await fetch(`${API_BASE_URL}/records/upload/chunk`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${accessToken}`,
+          },
+          body: formData,
+        });
+
+        if (!uploadChunkResponse.ok) {
+          const errorData = await uploadChunkResponse.json();
+          throw new Error(`Failed to upload chunk ${i + 1}: ${errorData.detail?.[0]?.msg || errorData.detail || uploadChunkResponse.statusText}`);
+        }
+
+        setUploadProgress(Math.round(((i + 1) / totalChunks) * 100));
+      }
+
+      // Step 3: Finalize Upload and Create Record
+      // This uses the /api/v1/records/upload endpoint to finalize the upload and create the record metadata.
+      const finalizeData = new URLSearchParams();
+      finalizeData.append('title', metadata.signLabel);
+      finalizeData.append('language', metadata.language);
+      finalizeData.append('upload_uuid', upload_uuid);
+      finalizeData.append('filename', filename);
+      finalizeData.append('total_chunks', String(totalChunks));
+
+      // --- ASSUMPTIONS FOR REQUIRED FIELDS ---
+      // The following fields are required by the new API endpoint.
+      // Please replace placeholder values with actual data from your application.
+
+      // The user object from `useAuth` has an `id` property for the user's ID.
+      if (!user?.id) {
+        throw new Error("User ID not found. Cannot complete upload.");
+      }
+      finalizeData.append('user_id', user.id);
+
+      // The API requires a category_id. This is a placeholder UUID.
+      // You should replace this with a real category ID from your application logic.
+      const category_id = '3fa85f64-5717-4562-b3fc-2c963f66afa6'; // FIXME: Replace with actual category ID
+      finalizeData.append('category_id', category_id);
+
+      finalizeData.append('media_type', 'video');
+      finalizeData.append('release_rights', 'creator');
+      
+      // Note: The new API endpoint `/records/upload` does not seem to accept `age_group` or `handedness`.
+      // These fields are still collected in the form but are not sent to the backend.
+      // You may want to remove them from the UI if they are no longer needed.
+
+      const finalizeUploadResponse = await fetch(`${API_BASE_URL}/records/upload`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Authorization': `Bearer ${accessToken}`,
+        },
+        body: finalizeData.toString(),
+      });
+
+      if (!finalizeUploadResponse.ok) {
+        const errorData = await finalizeUploadResponse.json();
+        const errorMessage = errorData.detail ? JSON.stringify(errorData.detail) : finalizeUploadResponse.statusText;
+        throw new Error(`Failed to finalize upload: ${errorMessage}`);
+      }
+      
+      toast({
+        title: "Video Submitted!",
+        description: "Your sign has been submitted for review. Thank you for contributing!",
+      });
+
+      // Reset form
+      setMetadata({ signLabel: '', language: '', ageGroup: '', handedness: '' });
+      resetRecording();
+    } catch (error) {
+      console.error("Submission error:", error);
+      toast({
+        title: "Submission Failed",
+        description: (error instanceof Error ? error.message : "An unknown error occurred.").substring(0, 300),
+        variant: "destructive"
+      });
+    } finally {
+      setIsSubmitting(false);
+      setUploadProgress(0);
+    }
   };
 
   return (
@@ -317,7 +402,7 @@ const Contribute = () => {
 
                 <div className="space-y-2">
                   <Label htmlFor="ageGroup">Age Group *</Label>
-                  <Select value={metadata.ageGroup} onValueChange={(value: any) => setMetadata(prev => ({ ...prev, ageGroup: value }))}>
+                  <Select value={metadata.ageGroup} onValueChange={(value: 'child' | 'youth' | 'adult' | 'senior') => setMetadata(prev => ({ ...prev, ageGroup: value }))}>
                     <SelectTrigger>
                       <SelectValue placeholder="Select age group" />
                     </SelectTrigger>
@@ -332,7 +417,7 @@ const Contribute = () => {
 
                 <div className="space-y-2">
                   <Label htmlFor="handedness">Handedness *</Label>
-                  <Select value={metadata.handedness} onValueChange={(value: any) => setMetadata(prev => ({ ...prev, handedness: value }))}>
+                  <Select value={metadata.handedness} onValueChange={(value: 'left' | 'right' | 'both') => setMetadata(prev => ({ ...prev, handedness: value }))}>
                     <SelectTrigger>
                       <SelectValue placeholder="Select handedness" />
                     </SelectTrigger>
@@ -344,13 +429,28 @@ const Contribute = () => {
                   </Select>
                 </div>
 
-                <Button 
-                  onClick={handleSubmit}
-                  className="w-full h-12 text-lg font-semibold"
-                  disabled={!recordedBlob && !uploadedFile}
-                >
-                  Submit Contribution
-                </Button>
+                <div className="pt-2">
+                  <Button 
+                    onClick={handleSubmit}
+                    className="w-full h-12 text-lg font-semibold"
+                    disabled={(!recordedBlob && !uploadedFile) || isSubmitting}
+                  >
+                    {isSubmitting ? (
+                      <>
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        Uploading...
+                      </>
+                    ) : (
+                      'Submit Contribution'
+                    )}
+                  </Button>
+                  {isSubmitting && (
+                    <div className="space-y-2 pt-2">
+                      <Progress value={uploadProgress} className="w-full mt-2" />
+                      <p className="text-sm text-muted-foreground text-center">{Math.round(uploadProgress)}% complete</p>
+                    </div>
+                  )}
+                </div>
               </div>
             </CardContent>
           </Card>

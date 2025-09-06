@@ -27,7 +27,7 @@ const Profile = () => {
     return <Navigate to="/auth" replace />;
   }
 
-  const userVideos = getVideosByContributor(user.id);
+  const userVideos = getVideosByContributor(user.uid);
   const approvedVideos = userVideos.filter(v => v.status === 'approved').length;
   const pendingVideos = userVideos.filter(v => v.status === 'pending').length;
   const rejectedVideos = userVideos.filter(v => v.status === 'rejected').length;
